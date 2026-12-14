@@ -31,6 +31,17 @@ const EPILOGUE = new RegExp(`^(尾声|后记|终章|尾章)(?:${SEP}(.*))?$`);
 
 const MAX_TITLE_LENGTH = 40;
 const TITLE_END = /[。！？…；]\s*$/;
+/** 允许无分隔符的句末标点：网文章节名常用 `！` / `？` / `…` 收尾。 */
+const SOFT_TITLE_END = /[！？…]\s*$/;
+
+/**
+ * 无分隔符的紧凑章节标记。只用于上述软标点豁免，
+ * 必须排除 `第一章的内容…`、`第一回合…` 这类正文句子。
+ */
+const COMPACT_CHAPTER_HEAD = new RegExp(
+  `^(?:[0-9]{1,4}[.、]\\s*)?(?:第${CN_NUM}(?:章(?![的])|回(?![的合]))|Chapter\\s*[0-9]+)`,
+  "i",
+);
 
 /** 标题行判定结果；`volume` 不是章节类型，单独参与结构装配。 */
 type TitleKind = ChapterKind | "volume";
@@ -109,6 +120,11 @@ export function looksLikeChapterTitle(line: string): boolean {
   return matches(CHAPTER_HEAD, line.trim());
 }
 
+/** 章号后没有分隔符时，只接受非正文句式的紧凑标记。 */
+function looksLikeCompactChapterTitle(line: string): boolean {
+  return matches(COMPACT_CHAPTER_HEAD, line.trim());
+}
+
 /**
  * 判断一行是否为标题。先 trim，再排除过长或句末带标点的正文行；
  * 用户规则优先，内置规则按 卷 → 章 → 番外 → 楔子 → 尾声 兜底。
@@ -127,8 +143,14 @@ function classifyTitle(
   const title = line.trim();
   if (!title) return null;
   if (title.length > MAX_TITLE_LENGTH) return null;
-  if (TITLE_END.test(title) && !(isolated && looksLikeChapterTitle(title))) {
-    return null;
+  if (TITLE_END.test(title)) {
+    // 有分隔符的标题沿用原有豁免；无分隔符时只放行 `！` / `？` / `…` 结尾，
+    // 避免把 `第一章的内容……。` 这类正文句子误判成标题。
+    const structured =
+      isolated &&
+      (looksLikeChapterTitle(title) ||
+        (SOFT_TITLE_END.test(title) && looksLikeCompactChapterTitle(title)));
+    if (!structured) return null;
   }
 
   for (const pattern of userPatterns) {

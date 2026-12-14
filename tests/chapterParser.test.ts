@@ -126,6 +126,45 @@ describe("parseChapters", () => {
     ]);
   });
 
+  it("recognizes compact punctuated headings without a separator when isolated", () => {
+    const parsed = parseChapters(
+      [
+        "第8章 支线任务",
+        "正文甲",
+        "",
+        "第9章只要你不努力，就没人知道你有多弱！",
+        "正文乙",
+        "",
+        "第10章 曲线救国",
+        "正文丙",
+      ],
+      "zh-CN",
+    );
+    expect(parsed.chapters.map((c) => c.title)).toEqual([
+      "第8章 支线任务",
+      "第9章只要你不努力，就没人知道你有多弱！",
+      "第10章 曲线救国",
+    ]);
+    expect(parsed.chapters[1].lines).toEqual(["正文乙"]);
+  });
+
+  it("still treats compact prose sentences with soft punctuation as body text", () => {
+    const parsed = parseChapters(
+      [
+        "第1章 标题",
+        "正文",
+        "",
+        "第一回合，他就落了下风！",
+        "",
+        "第一章的内容，他已经倒背如流！",
+      ],
+      "zh-CN",
+    );
+    expect(parsed.chapters.map((c) => c.title)).toEqual(["第1章 标题"]);
+    expect(parsed.chapters[0].lines).toContain("第一回合，他就落了下风！");
+    expect(parsed.chapters[0].lines).toContain("第一章的内容，他已经倒背如流！");
+  });
+
   it("keeps inline chapter references as body text", () => {
     const parsed = parseChapters(
       ["第6章 前情", "比如教材。", "第一章，人体七大魔力节点模型？", "很好，跳过。"],
