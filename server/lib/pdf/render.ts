@@ -490,12 +490,13 @@ function labelFor(language: string | undefined, zh: string, en: string): string 
 }
 
 /** 目录链接的命名目标：ASCII 且全书唯一。 */
-function destinationName(kind: "chapter" | "volume", index: number): string {
-  return `${kind}-${index}`;
+function destinationName(kind: "chapter" | "volume" | "description", index: number): string {
+  return kind === "description" ? "description" : `${kind}-${index}`;
 }
 
-/** 目录条目键（`v:<卷序号>` / `c:<章序号>`）→ 对应的命名目标。 */
+/** 目录条目键（`v:<卷序号>` / `c:<章序号>` / `d:description`）→ 对应的命名目标。 */
 function destinationForTocKey(key: string): string {
+  if (key === "d:description") return destinationName("description", 0);
   return key.startsWith("v:")
     ? destinationName("volume", Number(key.slice(2)))
     : destinationName("chapter", Number(key.slice(2)));
@@ -517,7 +518,7 @@ export type PdfBlock =
 interface TocEntry {
   title: string;
   depth: number;
-  /** 指向的页码键：`v:<序号>` 或 `c:<章序号>`。 */
+  /** 指向的页码键：`v:<序号>`、`c:<章序号>` 或 `d:description`。 */
   key: string;
 }
 
@@ -680,7 +681,7 @@ function addBookmark(
 /** 在当前页顶部注册命名目标；关闭目录页时跳过，避免产生多余的 Names 条目。 */
 function addPageDestination(
   state: RenderState,
-  kind: "chapter" | "volume",
+  kind: "chapter" | "volume" | "description",
   index: number,
 ): void {
   if (!state.tocLinks) return;
@@ -867,10 +868,23 @@ export function buildPdfVolumeNotes(book: PdfBook): Map<string, PdfVolume[]> {
   return notes;
 }
 
-function buildTocEntries(book: PdfBook, blocks: PdfBlock[]): TocEntry[] {
+function buildTocEntries(
+  book: PdfBook,
+  blocks: PdfBlock[],
+  includeDescription: boolean,
+): TocEntry[] {
   const volumeIds = new Set(volumeList(book).map((volume) => volume.id));
   const lastChapter = [...blocks].reverse().find((block) => block.kind === "chapter");
   const entries: TocEntry[] = [];
+
+  if (includeDescription && (book.meta.description ?? "").trim() !== "") {
+    // 简介页在阅读顺序中最先出现，目录与书签都放在最前。
+    entries.push({
+      title: labelFor(book.meta.language, "简介", "Description"),
+      depth: 0,
+      key: "d:description",
+    });
+  }
 
   blocks.forEach((block, index) => {
     if (block.kind === "volume") {
@@ -922,6 +936,10 @@ function drawDescriptionPage(state: RenderState, meta: PdfMeta): void {
   const description = meta.description?.trim();
   if (!description) return;
   startPage(state);
+  state.pages.set("d:description", state.pageCount);
+  addPageDestination(state, "description", 0);
+  addBookmark(state, labelFor(meta.language, "简介", "Description"), null);
+
   const elements = state.layout.typography.elements;
   const headingStyle = elements.tocTitle;
   const headingSize = BASE_FONT_SIZE * headingStyle.fontSize;
@@ -1203,7 +1221,12 @@ function buildPdf(
   const includeVolumePages = options.includeVolumePages ?? false;
   const blocks = planPdfBlocks(book, includeVolumePages);
   if (options.includeTocPage ?? false) {
-    drawTocPage(state, buildTocEntries(book, blocks), book.meta.language, tocPages);
+    drawTocPage(
+      state,
+      buildTocEntries(book, blocks, options.includeDescription ?? false),
+      book.meta.language,
+      tocPages,
+    );
   }
 
   const volumeNotes = includeVolumePages ? new Map<string, PdfVolume[]>() : buildPdfVolumeNotes(book);

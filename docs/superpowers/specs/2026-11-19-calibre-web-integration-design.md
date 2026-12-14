@@ -250,9 +250,9 @@ interface SavedCalibreConfig {
 2. **预检**：`GET /opds/download/<id>/epub/`，只读响应头后立即中止响应体：
    - 200/206 → 该书已有 EPUB；
      - `overwrite=false` → `409 CALIBRE_EPUB_EXISTS`，不执行上传；
-     - `overwrite=true` → 继续；
+     - `overwrite=true` → 先下载旧 EPUB 作为回滚副本，再 `POST /delete/<id>/EPUB` 删除旧格式；删除后用同一路径确认返回 404 才继续，否则 `403 CALIBRE_PUSH_DELETE_FORBIDDEN`（calibre-web 0.6.28 起不再允许直接覆盖）；
    - 404 → 没有 EPUB，继续；
-   - 401/403/其他 → 无法判断，继续走上传，由上传结果决定。
+   - 401/403/其他 → 无法判断，取消上传并返回 `502 CALIBRE_PUSH_UNVERIFIED`。
 3. 若 Cookie 中没有会话，或上传返回登录页 → 登录：
    - `GET /login` → 提取 `csrf_token`（`<input name="csrf_token" value="...">`，兼容属性顺序与引号；再尝试 `<meta name="csrf_token" content="...">`）。找不到 token 时仍发送空的 `csrf_token` 字段，交给上游判定（calibre-web 可能关闭了 CSRF）。
    - `POST /login`（`application/x-www-form-urlencoded`）：`csrf_token`、`username`、`password`、`remember_me=on`。
@@ -264,10 +264,11 @@ interface SavedCalibreConfig {
    - 同时发送请求头 `X-CSRFToken`。
 6. `POST /upload`；2xx/3xx 视为提交成功。
 7. 确认：再次请求 `GET /opds/download/<id>/epub/`，只读响应头后立即中止响应体；未就绪时等 300ms 重试一次。
-   - 预检时不存在、现在 200/206 → 成功；
-   - 预检时已存在（覆盖场景）：还要求 `content-length` 或 `last-modified` 与预检时不同，否则视为未确认；
-   - 404 → `502 CALIBRE_PUSH_UNVERIFIED`，文案提示「已提交但未确认，请到 calibre-web 检查」；
+   - 200/206 → 成功（覆盖场景已在上传前删除旧格式，因此重新出现只可能是新文件）；
+   - 404 → 失败，按是否覆盖过旧文件走回滚；
    - 其他状态同样按未确认处理。
+   - 不再比较 `content-length` / `last-modified`：calibre-web 开启“嵌入元数据”时下载的是临时导出文件，这两个头每次都会变化，旧实现因此会把“没覆盖”误报为成功。
+   - 覆盖流程在删除后若上传/确认失败，会尝试把预检时备份的旧 EPUB 传回去：恢复成功返回 `502 CALIBRE_PUSH_OVERWRITE_RESTORED`，恢复失败返回 `502 CALIBRE_PUSH_OVERWRITE_LOST`；备份阶段失败则返回 `502 CALIBRE_PUSH_BACKUP_FAILED` 且不删除原文件。
 8. 会话失效/CSRF 错误时，自动重新登录并重试一次；仍失败则报错。
 9. 全局同时只允许 1 次推送（占用时 `429 CALIBRE_BUSY`）；推送单独限流（默认 6 次/分钟）。
 10. 超时：登录与预检用 `CALIBRE_TIMEOUT_MS`，上传用 `CALIBRE_PUSH_TIMEOUT_MS`（默认 120s）；上传超时返回 `504 CALIBRE_TIMEOUT`，文案说明结果未确认。
@@ -285,6 +286,10 @@ interface SavedCalibreConfig {
 | 无封面 | 404 | `CALIBRE_NO_COVER` |
 | 只读连接（登录失败） | 403 | `CALIBRE_PUSH_UNAVAILABLE` |
 | 账号无上传权限 / 未开启上传 | 403 | `CALIBRE_PUSH_FORBIDDEN` |
+| 覆盖时无删除格式权限或删除失败 | 403 | `CALIBRE_PUSH_DELETE_FORBIDDEN` |
+| 覆盖前无法备份原 EPUB | 502 | `CALIBRE_PUSH_BACKUP_FAILED` |
+| 覆盖失败但已恢复原 EPUB | 502 | `CALIBRE_PUSH_OVERWRITE_RESTORED` |
+| 覆盖失败且原 EPUB 未恢复 | 502 | `CALIBRE_PUSH_OVERWRITE_LOST` |
 | 推送未确认 | 502 | `CALIBRE_PUSH_UNVERIFIED` |
 | 该书已有 EPUB 且未确认覆盖 | 409 | `CALIBRE_EPUB_EXISTS` |
 | 正在推送 | 429 | `CALIBRE_BUSY` |

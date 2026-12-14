@@ -55,7 +55,7 @@ const PUSH_DONE = "已推送到 calibre-web。";
 const NOT_CONNECTED_ERROR = "尚未连接 calibre-web，请先配置连接。";
 const PUSH_UNAVAILABLE_ERROR = "当前书籍无法推送到 calibre-web。";
 const GENERIC_ERROR = "操作失败，请稍后重试。";
-const CONFIRM_OVERWRITE = "该书已有 EPUB，推送会覆盖原文件，是否继续？";
+const CONFIRM_OVERWRITE = "该书已有 EPUB，calibre-web 会先删除旧 EPUB 再上传新文件以完成覆盖，是否继续？";
 
 /** 服务端错误码对应的固定中文文案，避免把上游细节直接暴露给用户。 */
 const FIXED_ERRORS: Record<string, string> = {

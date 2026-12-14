@@ -98,6 +98,8 @@ export async function buildEpub(
     { id: "theme-css", href: "styles/theme.css", mediaType: "text/css" },
   ];
   const spine: OpfSpineItem[] = [];
+  // 目录条目按阅读顺序累积；简介页排在最前，和 spine 顺序保持一致。
+  const navEntries: NavEntry[] = [];
 
   // 高级排版：未传入时回退主题默认值；背景按归一化后的结果决定是否落盘。
   const layout = options.layout ?? defaultLayoutFor(opts.themeId);
@@ -137,6 +139,10 @@ export async function buildEpub(
     oebps.file("description.xhtml", descriptionDocument(meta));
     manifest.push({ id: "description", href: "description.xhtml", mediaType: "application/xhtml+xml" });
     spine.push({ idref: "description" });
+    navEntries.push({
+      title: labelFor(language, "简介", "Description"),
+      href: "description.xhtml",
+    });
   }
 
   // 关闭目录页时不把 nav 排进 spine：EPUB 3 只要求在 manifest 中声明导航文档，
@@ -245,7 +251,6 @@ export async function buildEpub(
     });
   }
 
-  const navEntries: NavEntry[] = [];
   let currentVolumeNav: NavEntry | null = null;
 
   blocks.forEach((block, index) => {

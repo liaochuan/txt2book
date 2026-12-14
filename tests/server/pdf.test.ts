@@ -210,11 +210,13 @@ function pageObjectOrder(buffer: Buffer): number[] {
   return [...pages[1].matchAll(/(\d+)\s+0\s+R/g)].map((match) => Number(match[1]));
 }
 
-/** 解析 `/Names /Dests`，返回 `chapter-N` / `volume-N` → 目标页面对象号。 */
+/** 解析 `/Names /Dests`，返回 `chapter-N` / `volume-N` / `description` → 目标页面对象号。 */
 function destinationPageObjects(buffer: Buffer): Map<string, number> {
   const text = buffer.toString("latin1");
   const map = new Map<string, number>();
-  for (const match of text.matchAll(/\((chapter-\d+|volume-\d+)\)\s*\[\s*(\d+)\s+0\s+R\b/g)) {
+  for (const match of text.matchAll(
+    /\((chapter-\d+|volume-\d+|description)\)\s*\[\s*(\d+)\s+0\s+R\b/g,
+  )) {
     map.set(match[1], Number(match[2]));
   }
   return map;
@@ -284,9 +286,15 @@ function tocPrintedPageNumbers(buffer: Buffer): number[] {
   return numbers;
 }
 
-/** 目录链接数量的期望值：每个规划块（卷扉页/章节）对应一行目录。 */
-function expectedTocLinkCount(book: PdfBook, includeVolumePages: boolean): number {
-  return planPdfBlocks(book, includeVolumePages).length;
+/** 目录链接数量的期望值：每个规划块（卷扉页/章节）+ 可选的简介页各一行。 */
+function expectedTocLinkCount(
+  book: PdfBook,
+  includeVolumePages: boolean,
+  includeDescription = true,
+): number {
+  const description =
+    includeDescription && (book.meta.description ?? "").trim() !== "" ? 1 : 0;
+  return planPdfBlocks(book, includeVolumePages).length + description;
 }
 
 describe("resolvePdfFonts", () => {
@@ -608,6 +616,7 @@ describe("renderPdf", () => {
 
       expect(pdf).toContain("/Annots");
       expect(pdf).toContain("/S /GoTo");
+      expect(pdf).toContain("/D (description)");
       expect(pdf).toContain("/D (chapter-1)");
       expect(pdf).toContain("/D (volume-1)");
 
@@ -633,6 +642,7 @@ describe("renderPdf", () => {
         "chapter-1",
         "chapter-2",
         "chapter-3",
+        "description",
         "volume-1",
         "volume-2",
       ]);
@@ -647,12 +657,13 @@ describe("renderPdf", () => {
         return pageNumberOf(result.buffer, objectNumber);
       };
 
-      // 目录行顺序：卷 1、第 1 章、第 2 章、卷 2、第 3 章。
-      expect(targetPage("volume-1")).toBe(printed[0]);
-      expect(targetPage("chapter-1")).toBe(printed[1]);
-      expect(targetPage("chapter-2")).toBe(printed[2]);
-      expect(targetPage("volume-2")).toBe(printed[3]);
-      expect(targetPage("chapter-3")).toBe(printed[4]);
+      // 目录行顺序：简介、卷 1、第 1 章、第 2 章、卷 2、第 3 章。
+      expect(targetPage("description")).toBe(printed[0]);
+      expect(targetPage("volume-1")).toBe(printed[1]);
+      expect(targetPage("chapter-1")).toBe(printed[2]);
+      expect(targetPage("chapter-2")).toBe(printed[3]);
+      expect(targetPage("volume-2")).toBe(printed[4]);
+      expect(targetPage("chapter-3")).toBe(printed[5]);
     });
 
     it("degrades volume toc links to the carrier chapter when volume pages are off", async () => {
@@ -673,6 +684,7 @@ describe("renderPdf", () => {
         "chapter-1",
         "chapter-2",
         "chapter-3",
+        "description",
       ]);
 
       const targetPage = (name: string): number => {
@@ -681,12 +693,13 @@ describe("renderPdf", () => {
         return pageNumberOf(result.buffer, objectNumber);
       };
 
-      // 目录行顺序：卷 1、第 1 章、第 2 章、卷 2、第 3 章。
-      expect(printed[0]).toBe(printed[1]);
-      expect(printed[3]).toBe(printed[4]);
-      expect(targetPage("chapter-1")).toBe(printed[1]);
-      expect(targetPage("chapter-2")).toBe(printed[2]);
-      expect(targetPage("chapter-3")).toBe(printed[4]);
+      // 目录行顺序：简介、卷 1、第 1 章、第 2 章、卷 2、第 3 章。
+      expect(targetPage("description")).toBe(printed[0]);
+      expect(printed[1]).toBe(printed[2]);
+      expect(printed[4]).toBe(printed[5]);
+      expect(targetPage("chapter-1")).toBe(printed[2]);
+      expect(targetPage("chapter-2")).toBe(printed[3]);
+      expect(targetPage("chapter-3")).toBe(printed[5]);
     });
 
     it("does not add toc links when includeTocPage is false", async () => {

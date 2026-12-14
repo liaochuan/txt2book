@@ -128,6 +128,42 @@ function pushForbidden(): CalibreError {
     "该账号没有上传权限，或 calibre-web 未开启上传功能。",
   );
 }
+/**
+ * calibre-web 0.6.28 起拒绝在已有同名格式上直接上传（`upload_book_formats`
+ * 会提示先删除格式），且无删除权限时仍返回 302。覆盖只能“先删后传”，
+ * 删除失败时必须在上传前中止。
+ */
+function pushDeleteForbidden(): CalibreError {
+  return new CalibreError(
+    "CALIBRE_PUSH_DELETE_FORBIDDEN",
+    403,
+    "calibre-web 0.6.28 起不再允许直接覆盖已有 EPUB；当前账号没有删除格式的权限。请先在 calibre-web 中删除原 EPUB，或授予该账号删除权限后重试。",
+  );
+}
+/** 覆盖前无法备份原 EPUB（过大、超时等）：拒绝删除，原文件保持不动。 */
+function pushBackupFailed(): CalibreError {
+  return new CalibreError(
+    "CALIBRE_PUSH_BACKUP_FAILED",
+    502,
+    "无法备份原 EPUB，已取消覆盖，避免误删原文件。",
+  );
+}
+/** 覆盖失败但旧文件已重新上传：文件可继续使用，只是本次推送未生效。 */
+function pushOverwriteRestored(): CalibreError {
+  return new CalibreError(
+    "CALIBRE_PUSH_OVERWRITE_RESTORED",
+    502,
+    "覆盖失败，已恢复原 EPUB，请稍后重试。",
+  );
+}
+/** 覆盖失败且旧文件也没能恢复：必须提示用户人工检查。 */
+function pushOverwriteLost(): CalibreError {
+  return new CalibreError(
+    "CALIBRE_PUSH_OVERWRITE_LOST",
+    502,
+    "覆盖失败，且原 EPUB 未能自动恢复，请到 calibre-web 检查。",
+  );
+}
 /** 读不到编辑页时 fail closed，避免上传后简介/书号被清空。 */
 function pushMetadataUnavailable(): CalibreError {
   return new CalibreError(
@@ -499,17 +535,9 @@ export function createCalibreService(
     }
   }
 
-  /** 读取单值响应头并去掉首尾空白。 */
-  function headerText(value: string | string[] | undefined): string | undefined {
-    const text = Array.isArray(value) ? value[0] : value;
-    return text === undefined ? undefined : text.trim();
-  }
-
   interface EpubHead {
     status: number;
     exists: boolean;
-    contentLength?: string;
-    lastModified?: string;
   }
 
   /** EPUB 预检/确认：只读响应头，不下载正文。 */
@@ -530,9 +558,55 @@ export function createCalibreService(
     return {
       status: response.status,
       exists: response.status === 200 || response.status === 206,
-      contentLength: headerText(response.headers["content-length"]),
-      lastModified: headerText(response.headers["last-modified"]),
     };
+  }
+
+  /**
+   * 覆盖前把现有 EPUB 读入内存作为回滚副本。
+   * 大小沿用 `CALIBRE_MAX_FILE_BYTES`；超限或读取失败都取消失败关闭。
+   */
+  async function downloadEpub(
+    target: CalibreTarget,
+    connection: CalibreConnection,
+    bookId: number,
+  ): Promise<Buffer> {
+    const response = await calibreRequest(target, buildDownloadPath(bookId, "epub"), {
+      headers: readHeaders(connection, "application/epub+zip"),
+      timeoutMs: FILE_TIMEOUT_MS,
+      maxBytes: config.calibreMaxFileBytes,
+      cookies: connection.cookies,
+      collectCookies: connection.cookies,
+    });
+
+    if (response.status === 401 || response.status === 403) throw authFailed();
+    if (response.status !== 200 && response.status !== 206) throw upstream();
+    return response.body;
+  }
+
+  /**
+   * 删除书上的单个格式。calibre-web 在无删除权限时会返回 302 并闪一条错误，
+   * 因此调用方必须再确认格式是否真的消失（见 `pushEpub`），不能只看状态码。
+   */
+  async function deleteEpubFormat(
+    target: CalibreTarget,
+    connection: CalibreConnection,
+    bookId: number,
+    csrf: string,
+  ): Promise<Awaited<ReturnType<typeof calibreRequest>>> {
+    const body = new URLSearchParams({ csrf_token: csrf }).toString();
+    return calibreRequest(target, `/delete/${bookId}/EPUB`, {
+      method: "POST",
+      headers: {
+        ...readHeaders(connection, "text/html,application/xhtml+xml"),
+        "content-type": "application/x-www-form-urlencoded",
+        "x-csrftoken": csrf,
+      },
+      body: Buffer.from(body, "utf8"),
+      timeoutMs: config.calibrePushTimeoutMs,
+      maxBytes: UPLOAD_MAX_BYTES,
+      cookies: connection.cookies,
+      collectCookies: connection.cookies,
+    });
   }
 
   interface CsrfForm {
@@ -667,8 +741,14 @@ export function createCalibreService(
    * 先预检目标格式是否已存在；未显式覆盖时直接返回 409，绝不发起上传。
    * 预检无法判定（超时、不可达、3xx 或其他非 200/206/404）时同样取消上传并
    * 返回 `CALIBRE_PUSH_UNVERIFIED`，避免在状态未知时覆盖已有文件。
-   * 上传后再次只读下载路径确认：原本不存在则出现即成功；原本已存在则必须
-   * 看到 `content-length` 或 `last-modified` 变化。
+   *
+   * calibre-web 0.6.28 起 `upload_book_formats` 会拒绝覆盖已有格式（即使请求
+   * 成功返回，旧文件也不会变化），因此覆盖流程是：
+   * 备份旧 EPUB → 删除旧格式 → 上传新 EPUB → 确认格式重新出现。
+   * 删除失败时在上传前中止；删除后上传/确认失败则尝试把备份传回去。
+   * 确认只检查格式是否存在，不比较 `content-length` / `last-modified`：
+   * calibre-web 开启“嵌入元数据”时下载的是临时导出文件，响应头每次都会变化，
+   * 用它们判断是否覆盖会产生假成功。
    */
   async function pushEpub(
     bookId: number,
@@ -712,8 +792,25 @@ export function createCalibreService(
       let csrfForm = await resolveCsrfForm(target, connection, bookId, loginToken);
       if (!csrfForm.hasEditForm || csrfForm.token === "") throw pushMetadataUnavailable();
 
+      /** 会话/CSRF 过期后重新登录并重读编辑页表单。 */
+      const relogin = async (): Promise<void> => {
+        const attempt = await performLogin(
+          target,
+          connection.username,
+          connection.password,
+          connection.cookies,
+        );
+        if (!attempt.ok) throw pushForbidden();
+        csrfForm = await resolveCsrfForm(target, connection, bookId, attempt.token);
+        if (!csrfForm.hasEditForm || csrfForm.token === "") {
+          throw pushMetadataUnavailable();
+        }
+      };
+
       const sendUpload = async (
         csrf: string,
+        payload: Buffer,
+        name: string,
       ): Promise<Awaited<ReturnType<typeof calibreRequest>>> => {
         const boundary = `----txt2book${randomBytes(12).toString("hex")}`;
         const body = buildMultipartBody({
@@ -723,9 +820,9 @@ export function createCalibreService(
           file: {
             field: "btn-upload-format",
             // 调用方可能传入书名或已带后缀的文件名；去掉后缀后统一清洗。
-            filename: sanitizeEpubFilename(filename.replace(/\.epub$/i, "")),
+            filename: sanitizeEpubFilename(name.replace(/\.epub$/i, "")),
             contentType: "application/epub+zip",
-            data,
+            data: payload,
           },
         });
 
@@ -745,62 +842,173 @@ export function createCalibreService(
         });
       };
 
-      let response: Awaited<ReturnType<typeof calibreRequest>>;
-      try {
-        response = await sendUpload(csrfForm.token);
-        if (needsRelogin(response)) {
-          const attempt = await performLogin(
-            target,
-            connection.username,
-            connection.password,
-            connection.cookies,
-          );
-          if (!attempt.ok) throw pushForbidden();
-
-          csrfForm = await resolveCsrfForm(target, connection, bookId, attempt.token);
-          if (!csrfForm.hasEditForm || csrfForm.token === "") {
-            throw pushMetadataUnavailable();
+      const uploadOnce = async (): Promise<void> => {
+        let response: Awaited<ReturnType<typeof calibreRequest>>;
+        try {
+          response = await sendUpload(csrfForm.token, data, filename);
+          if (needsRelogin(response)) {
+            await relogin();
+            response = await sendUpload(csrfForm.token, data, filename);
           }
-          response = await sendUpload(csrfForm.token);
+        } catch (error) {
+          if (error instanceof CalibreError && error.code === "CALIBRE_TIMEOUT") {
+            throw pushTimedOut();
+          }
+          throw error;
         }
+
+        // 重试后仍然是登录跳转或 CSRF 错误，说明会话/权限不可用。
+        if (needsRelogin(response)) throw pushForbidden();
+        if (response.status === 401 || response.status === 403) throw pushForbidden();
+        if (response.status === 413) throw pushTooLarge();
+        if (response.status < 200 || response.status >= 400) throw upstream();
+      };
+
+      // 覆盖时先备份并删除旧格式；删除失败（无权限时 calibre-web 仍返回 302）
+      // 靠“格式是否真的消失”判断，绝不带着旧格式继续上传。
+      let backup: Buffer | null = null;
+      let deleted = false;
+
+      /** 覆盖失败后尽力恢复旧 EPUB；返回是否确认恢复成功。 */
+      const restoreOriginal = async (): Promise<boolean> => {
+        if (backup === null) return false;
+        try {
+          const head = await readEpubHead(target, connection, epubPath);
+          if (head.exists) {
+            let deletion = await deleteEpubFormat(
+              target,
+              connection,
+              bookId,
+              csrfForm.token,
+            );
+            if (needsRelogin(deletion)) {
+              await relogin();
+              deletion = await deleteEpubFormat(target, connection, bookId, csrfForm.token);
+            }
+            if (deletion.status >= 400) return false;
+            const gone = await readEpubHead(target, connection, epubPath);
+            if (gone.exists) return false;
+          }
+
+          let response = await sendUpload(csrfForm.token, backup, filename);
+          if (needsRelogin(response)) {
+            await relogin();
+            response = await sendUpload(csrfForm.token, backup, filename);
+          }
+          if (response.status < 200 || response.status >= 400) return false;
+
+          let after = await readEpubHead(target, connection, epubPath);
+          if (after.status === 404) {
+            await new Promise<void>((resolve) => setTimeout(resolve, VERIFY_RETRY_MS));
+            after = await readEpubHead(target, connection, epubPath);
+          }
+          return after.exists;
+        } catch {
+          return false;
+        }
+      };
+
+      /**
+       * 覆盖前的失败路径：先确认旧文件是否仍在，避免把还在的文件多删一次；
+       * 只有确认已消失（删除请求可能已生效）时才回传备份。
+       */
+      const ensureOriginalPresent = async (): Promise<boolean> => {
+        try {
+          const head = await readEpubHead(target, connection, epubPath);
+          if (head.exists) return true;
+        } catch {
+          // 读不到时继续尝试回传备份。
+        }
+        return restoreOriginal();
+      };
+
+      if (before.exists) {
+        try {
+          backup = await downloadEpub(target, connection, bookId);
+        } catch {
+          throw pushBackupFailed();
+        }
+
+        let deletion: Awaited<ReturnType<typeof calibreRequest>> | null = null;
+        try {
+          deletion = await deleteEpubFormat(target, connection, bookId, csrfForm.token);
+          if (needsRelogin(deletion)) {
+            await relogin();
+            deletion = await deleteEpubFormat(target, connection, bookId, csrfForm.token);
+          }
+        } catch (error) {
+          // 删除请求可能已在服务端生效：不要直接返回，先确认旧文件是否还在。
+          const safe = await ensureOriginalPresent();
+          if (!safe) throw pushOverwriteLost();
+          if (error instanceof CalibreError) throw error;
+          throw pushDeleteForbidden();
+        }
+
+        if (
+          deletion === null ||
+          deletion.status === 401 ||
+          deletion.status === 403 ||
+          needsRelogin(deletion)
+        ) {
+          const safe = await ensureOriginalPresent();
+          if (!safe) throw pushOverwriteLost();
+          throw pushDeleteForbidden();
+        }
+        if (deletion.status >= 400) {
+          const safe = await ensureOriginalPresent();
+          if (!safe) throw pushOverwriteLost();
+          throw upstream();
+        }
+
+        let gone: EpubHead | null = null;
+        try {
+          gone = await readEpubHead(target, connection, epubPath);
+        } catch {
+          gone = null;
+        }
+        if (gone === null) {
+          const safe = await ensureOriginalPresent();
+          if (!safe) throw pushOverwriteLost();
+          throw pushDeleteForbidden();
+        }
+        if (gone.exists) throw pushDeleteForbidden();
+        deleted = true;
+      }
+
+      try {
+        await uploadOnce();
+
+        // 确认时上游不可达/超时同样视为“已提交但未确认”，避免谎报失败。
+        let after: EpubHead;
+        try {
+          after = await readEpubHead(target, connection, epubPath);
+          if (after.status === 404) {
+            await new Promise<void>((resolve) => setTimeout(resolve, VERIFY_RETRY_MS));
+            after = await readEpubHead(target, connection, epubPath);
+          }
+        } catch {
+          throw pushUnverified();
+        }
+        if (!after.exists) throw pushUnverified();
       } catch (error) {
-        if (error instanceof CalibreError && error.code === "CALIBRE_TIMEOUT") {
-          throw pushTimedOut();
+        if (deleted) {
+          const restored = await restoreOriginal();
+          if (restored) {
+            // 旧文件已恢复；上传旧文件可能再次改写元数据，尽力回写一次。
+            try {
+              await restoreMetadata(target, connection, bookId, csrfForm);
+            } catch {
+              // 文件已恢复，元数据留给用户检查；错误消息中会提示。
+            }
+            throw pushOverwriteRestored();
+          }
+          throw pushOverwriteLost();
         }
         throw error;
       }
 
-      // 重试后仍然是登录跳转或 CSRF 错误，说明会话/权限不可用。
-      if (needsRelogin(response)) throw pushForbidden();
-      if (response.status === 401 || response.status === 403) throw pushForbidden();
-      if (response.status === 413) throw pushTooLarge();
-      if (response.status < 200 || response.status >= 400) throw upstream();
-
       // 格式已保存；立即回写上传时被 calibre-web 清空/改写的元数据。
       await restoreMetadata(target, connection, bookId, csrfForm);
-
-      // 确认时上游不可达/超时同样视为“已提交但未确认”，避免谎报失败。
-      try {
-        let after = await readEpubHead(target, connection, epubPath);
-        if (after.status === 404) {
-          await new Promise<void>((resolve) => setTimeout(resolve, VERIFY_RETRY_MS));
-          after = await readEpubHead(target, connection, epubPath);
-        }
-
-        if (after.exists) {
-          if (!before.exists) return;
-          if (
-            before.contentLength !== after.contentLength ||
-            before.lastModified !== after.lastModified
-          ) {
-            return;
-          }
-        }
-      } catch {
-        throw pushUnverified();
-      }
-
-      throw pushUnverified();
     } finally {
       pushing = false;
     }

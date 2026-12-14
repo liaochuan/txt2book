@@ -768,7 +768,7 @@ function descriptionPage(meta: BookMeta): string | null {
 
   const title = labelFor(meta.language, "简介", "Description");
   const parts = [
-    '<section class="description-page">',
+    '<section class="description-page" id="description">',
     `<h1 class="description-title">${escapeHtml(title)}</h1>`,
   ];
 
@@ -857,12 +857,17 @@ export async function buildHtml(
   const body: string[] = [];
   const cover = coverPage(book);
   if (cover) body.push(cover);
-  if (opts.includeDescription) {
-    const description = descriptionPage(meta);
-    if (description) body.push(description);
-  }
+  const description = opts.includeDescription ? descriptionPage(meta) : null;
+  if (description) body.push(description);
 
   const tocItems = buildTocItems(blocks, new Set(book.volumes.map((volume) => volume.id)));
+  if (description) {
+    // 简介页在阅读顺序中位于所有卷/章之前，目录与侧栏保持一致。
+    tocItems.unshift({
+      title: labelFor(meta.language, "简介", "Description"),
+      href: "#description",
+    });
+  }
   // 侧栏始终生成；正文目录页仍由 includeTocPage 控制，二者共用同一批锚点。
   const sidebarHtml = sidebar(tocItems, meta.language);
   if (opts.includeTocPage) body.push(tocPage(tocItems, meta.language));

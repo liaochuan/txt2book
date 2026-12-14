@@ -56,6 +56,8 @@ describe("buildHtml", () => {
     expect(text).toContain('<html lang="zh-CN">');
     expect(text).toContain("<title>测试书</title>");
     expect(text).toContain('class="description-page"');
+    expect(text).toContain('<section class="description-page" id="description">');
+    expect(text).toContain('href="#description">简介</a>');
     expect(text).not.toMatch(/src="https?:/);
     expect(text).not.toMatch(/href="https?:/);
   });

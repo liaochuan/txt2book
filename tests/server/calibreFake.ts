@@ -66,6 +66,12 @@ export interface FakeCalibreOptions {
   epubHeadDestroy?: boolean;
   /** 上传响应状态；默认 302（重定向到 `/book/<id>`）。 */
   uploadStatus?: number;
+  /** 前 N 次上传返回 500，用于测试覆盖失败后的回滚。 */
+  uploadFailures?: number;
+  /** 是否由假服务拒绝已有同名格式（模拟 calibre-web 0.6.28）。默认 true。 */
+  refuseExistingFormat?: boolean;
+  /** `POST /delete/:id/:format` 是否真的删除；false 时只返回 302（模拟无删除权限）。 */
+  deleteFormatWorks?: boolean;
   /** 前 N 次上传返回 302 `/login`，模拟会话/CSRF 过期。 */
   uploadLoginRedirects?: number;
   /** 人为延迟 `/upload` 响应，用于测试并发推送返回 `CALIBRE_BUSY`。 */
@@ -110,6 +116,8 @@ export interface FakeCalibre {
   requests: FakeCalibreRequest[];
   uploads: FakeCalibreUpload[];
   metadataRestores: FakeCalibreMetadataRestore[];
+  /** 当前实际“保存”的 EPUB 字节；删除格式后清空。 */
+  storedEpubs: Map<number, Buffer>;
   close(): Promise<void>;
 }
 
@@ -341,6 +349,7 @@ export async function startCalibreFake(options: FakeCalibreOptions): Promise<Fak
   const requests: FakeCalibreRequest[] = [];
   const uploads: FakeCalibreUpload[] = [];
   const metadataRestores: FakeCalibreMetadataRestore[] = [];
+  const storedEpubs = new Map<number, Buffer>();
 
   /** 每本书当前是否已有 EPUB，以及预检/确认阶段暴露的响应头。 */
   const epubStates = new Map<number, { exists: boolean; length: number; lastModified?: string }>();
@@ -352,8 +361,14 @@ export async function startCalibreFake(options: FakeCalibreOptions): Promise<Fak
         ? {}
         : { lastModified: options.epubLastModified }),
     });
+    if (book.hasEpub === true) {
+      storedEpubs.set(book.id, Buffer.alloc(options.epubContentLength ?? 1024, 0x65));
+    }
   }
   let loginRedirectsLeft = options.uploadLoginRedirects ?? 0;
+  let uploadFailuresLeft = options.uploadFailures ?? 0;
+  const deleteFormatWorks = options.deleteFormatWorks !== false;
+  const refuseExistingFormat = options.refuseExistingFormat !== false;
 
   const handle = (request: IncomingMessage, response: ServerResponse): void => {
     const url = new URL(request.url ?? "/", "http://fake");
@@ -463,6 +478,31 @@ export async function startCalibreFake(options: FakeCalibreOptions): Promise<Fak
       return;
     }
 
+    const deleteFormat = /^\/delete\/(\d+)\/([A-Za-z0-9]+)$/.exec(pathname);
+    if (request.method === "POST" && deleteFormat !== null) {
+      const chunks: Buffer[] = [];
+      request.on("data", (chunk: Buffer) => chunks.push(chunk));
+      request.on("end", () => {
+        record.body = Buffer.concat(chunks).toString("utf8");
+        const bookId = Number(deleteFormat[1]);
+        const format = deleteFormat[2].toUpperCase();
+
+        // calibre-web 在没有删除权限时同样返回 302，只是不删除任何东西。
+        if (deleteFormatWorks && format === "EPUB") {
+          const state = epubStates.get(bookId);
+          if (state !== undefined) state.exists = false;
+          storedEpubs.delete(bookId);
+        }
+
+        response.writeHead(302, {
+          location: `/admin/book/${bookId}`,
+          "content-length": "0",
+        });
+        response.end();
+      });
+      return;
+    }
+
     if (request.method === "POST" && pathname === "/upload") {
       const chunks: Buffer[] = [];
       request.on("data", (chunk: Buffer) => chunks.push(chunk));
@@ -481,28 +521,47 @@ export async function startCalibreFake(options: FakeCalibreOptions): Promise<Fak
             return;
           }
 
+          if (uploadFailuresLeft > 0) {
+            uploadFailuresLeft -= 1;
+            send(response, 500, { "content-type": "text/plain; charset=utf-8" }, "upload failed");
+            return;
+          }
+
           const status = options.uploadStatus ?? 302;
           if (status >= 400) {
             send(response, status, { "content-type": "text/plain; charset=utf-8" }, "upload failed");
             return;
           }
 
-          if (options.skipEpubAfterUpload !== true) {
-            const bookId = Number(upload.fields.book_id);
-            if (Number.isSafeInteger(bookId) && bookId > 0) {
-              const lastModified =
-                options.epubLastModifiedAfterUpload ?? options.epubLastModified;
-              epubStates.set(bookId, {
-                exists: true,
-                length:
-                  options.epubContentLengthAfterUpload ?? Math.max(0, upload.data?.length ?? 0),
-                ...(lastModified === undefined ? {} : { lastModified }),
-              });
-            }
+          const bookId = Number(upload.fields.book_id);
+          const state = Number.isSafeInteger(bookId) && bookId > 0 ? epubStates.get(bookId) : undefined;
+          // calibre-web 0.6.28 拒绝覆盖已有格式，但仍然返回成功页面。
+          if (
+            refuseExistingFormat &&
+            state !== undefined &&
+            state.exists &&
+            options.skipEpubAfterUpload !== true
+          ) {
+            send(
+              response,
+              200,
+              { "content-type": "application/json; charset=utf-8" },
+              JSON.stringify({ location: `/admin/book/${bookId}` }),
+            );
+            return;
+          }
+
+          if (options.skipEpubAfterUpload !== true && state !== undefined) {
+            const lastModified =
+              options.epubLastModifiedAfterUpload ?? options.epubLastModified;
+            state.exists = true;
+            state.length =
+              options.epubContentLengthAfterUpload ?? Math.max(0, upload.data?.length ?? 0);
+            if (lastModified !== undefined) state.lastModified = lastModified;
+            storedEpubs.set(bookId, Buffer.from(upload.data ?? Buffer.alloc(0)));
           }
 
           if (status >= 300 && status < 400) {
-            const bookId = upload.fields.book_id ?? "";
             response.writeHead(status, { location: `/book/${bookId}`, "content-length": "0" });
             response.end();
             return;
@@ -700,6 +759,7 @@ export async function startCalibreFake(options: FakeCalibreOptions): Promise<Fak
     requests,
     uploads,
     metadataRestores,
+    storedEpubs,
     close: () => closeServer(server),
   };
 }

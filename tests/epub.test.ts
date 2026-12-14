@@ -128,8 +128,15 @@ describe("buildEpub structure", () => {
     expect(opf).toMatch(/<itemref idref="description"\/>/);
     expect(opf.indexOf('idref="description"')).toBeLessThan(opf.indexOf('idref="nav"'));
 
+    // 简介页也要出现在目录里，并位于所有卷/章之前。
+    const nav = await text("OEBPS/nav.xhtml");
+    expect(nav).toMatch(/<ol>\s*<li><a href="description\.xhtml">简介<\/a><\/li>/);
+    const ncx = await text("OEBPS/toc.ncx");
+    expect(ncx).toContain('<content src="description.xhtml"/>');
+
     const without = await build(book, { ...options, includeDescription: false });
     expect(without.zip.file("OEBPS/description.xhtml")).toBeNull();
+    expect(await without.text("OEBPS/nav.xhtml")).not.toContain("description.xhtml");
   });
 
   it("keeps paragraph breaks in the description page", async () => {
@@ -253,7 +260,9 @@ describe("buildEpub structure", () => {
       ],
     });
     const nav = await text("OEBPS/nav.xhtml");
-    expect(nav).toMatch(/<ol>\s*<li><a href="text\/chapter-1\.xhtml">第一章<\/a><\/li>/);
+    expect(nav).toMatch(
+      /<ol>\s*<li><a href="description\.xhtml">简介<\/a><\/li>\s*<li><a href="text\/chapter-1\.xhtml">第一章<\/a><\/li>/,
+    );
   });
 
   it("escapes xml in every generated page", async () => {
@@ -352,7 +361,8 @@ describe("buildEpub structure", () => {
     const ncxHrefs = [...ncx.matchAll(/<content src="([^"]+)"/g)].map(
       (match) => match[1].split("#")[0],
     );
-    expect(navHrefs.length).toBe(3);
+    expect(navHrefs.length).toBe(4);
+    expect(navHrefs[0]).toBe("description.xhtml");
     expect(ncxHrefs).toEqual(navHrefs);
   });
 

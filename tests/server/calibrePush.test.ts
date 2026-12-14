@@ -209,7 +209,7 @@ describe("calibreService pushEpub", () => {
     expect(fake.requests.some((item) => item.path === "/upload")).toBe(true);
   });
 
-  it("uploads when overwrite=true for an existing EPUB", async () => {
+  it("overwrites an existing EPUB by deleting the old format before uploading", async () => {
     const fake = await startFake({
       books: bookOne({ hasEpub: true }),
       epubContentLength: 100,
@@ -220,7 +220,13 @@ describe("calibreService pushEpub", () => {
     await service.pushEpub(1, EPUB_DATA, "三体", true);
 
     expect(fake.uploads).toHaveLength(1);
-    expect(fake.requests.filter((item) => item.path === EPUB_PATH)).toHaveLength(2);
+    expect(fake.requests.some((item) => item.method === "POST" && item.path === "/delete/1/EPUB")).toBe(
+      true,
+    );
+    expect(fake.storedEpubs.get(1)?.equals(EPUB_DATA)).toBe(true);
+    expect(fake.metadataRestores).toHaveLength(1);
+    // 预检、备份、删除后确认、上传后确认。
+    expect(fake.requests.filter((item) => item.path === EPUB_PATH)).toHaveLength(4);
   });
 
   it("reports CALIBRE_PUSH_UNAVAILABLE for a read-only connection", async () => {
@@ -302,11 +308,27 @@ describe("calibreService pushEpub", () => {
     expect(fake.requests.filter((item) => item.path === EPUB_PATH).length).toBeGreaterThanOrEqual(3);
   });
 
-  it("treats an unchanged content-length after overwrite as unverified", async () => {
+  it("treats a successful overwrite as done even when the download headers never change", async () => {
+    // calibre-web 开启“嵌入元数据”时，下载的是临时导出文件，content-length /
+    // last-modified 每次都可能变化；旧实现会因此把“没覆盖”误报为成功。
+    // 新实现只确认删除旧格式后 EPUB 是否重新出现。
     const fake = await startFake({
       books: bookOne({ hasEpub: true }),
       epubContentLength: 100,
       epubContentLengthAfterUpload: 100,
+      epubLastModified: "Wed, 01 Jan 2026 00:00:00 GMT",
+      epubLastModifiedAfterUpload: "Wed, 01 Jan 2026 00:00:00 GMT",
+    });
+    const service = await connectedService(fake);
+
+    await expect(service.pushEpub(1, EPUB_DATA, "三体", true)).resolves.toBeUndefined();
+    expect(fake.storedEpubs.get(1)?.equals(EPUB_DATA)).toBe(true);
+  });
+
+  it("aborts before uploading when the old EPUB cannot be deleted", async () => {
+    const fake = await startFake({
+      books: bookOne({ hasEpub: true }),
+      deleteFormatWorks: false,
     });
     const service = await connectedService(fake);
 
@@ -314,18 +336,43 @@ describe("calibreService pushEpub", () => {
       .pushEpub(1, EPUB_DATA, "三体", true)
       .catch((caught: unknown) => caught);
 
-    expect(error).toMatchObject({ code: "CALIBRE_PUSH_UNVERIFIED", statusCode: 502 });
+    expect(error).toMatchObject({ code: "CALIBRE_PUSH_DELETE_FORBIDDEN", statusCode: 403 });
+    expect(fake.uploads).toHaveLength(0);
+    // 原格式仍在，未被删除。
+    expect(fake.storedEpubs.has(1)).toBe(true);
   });
 
-  it("accepts a changed content-length after overwrite", async () => {
+  it("restores the original EPUB when the upload fails after deletion", async () => {
     const fake = await startFake({
       books: bookOne({ hasEpub: true }),
-      epubContentLength: 100,
-      epubContentLengthAfterUpload: 200,
+      uploadFailures: 1,
     });
     const service = await connectedService(fake);
 
-    await expect(service.pushEpub(1, EPUB_DATA, "三体", true)).resolves.toBeUndefined();
+    const error = await service
+      .pushEpub(1, EPUB_DATA, "三体", true)
+      .catch((caught: unknown) => caught);
+
+    expect(error).toMatchObject({ code: "CALIBRE_PUSH_OVERWRITE_RESTORED", statusCode: 502 });
+    // 第一次上传失败，第二次是回滚用的原文件。
+    expect(fake.uploads).toHaveLength(2);
+    expect(fake.storedEpubs.get(1)).toEqual(Buffer.alloc(1024, 0x65));
+  });
+
+  it("reports an unrecoverable overwrite when both upload and restore fail", async () => {
+    const fake = await startFake({
+      books: bookOne({ hasEpub: true }),
+      uploadFailures: 2,
+    });
+    const service = await connectedService(fake);
+
+    const error = await service
+      .pushEpub(1, EPUB_DATA, "三体", true)
+      .catch((caught: unknown) => caught);
+
+    expect(error).toMatchObject({ code: "CALIBRE_PUSH_OVERWRITE_LOST", statusCode: 502 });
+    expect(fake.uploads).toHaveLength(2);
+    expect(fake.storedEpubs.has(1)).toBe(false);
   });
 
   it("rejects a concurrent push with CALIBRE_BUSY (429)", async () => {
