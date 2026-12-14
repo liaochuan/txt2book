@@ -48,6 +48,69 @@ docs/           设计与计划文档
 - 样式统一走 `src/styles/tokens.css` 的 CSS 变量，不在模板里堆内联样式。
 - 所有用户可见文案用中文；代码、路径、API 字段保持英文。
 
+## 构建与发布
+
+### 本地启动
+
+```bash
+npm install
+# 终端 1：后端 API，监听 3000，自动加载 .env
+npm run dev:server
+# 终端 2：前端 Vite 开发服务器，/api 代理到 3000
+npm run dev
+```
+
+生产模式本地启动：
+
+```bash
+npm run build   # 生成 dist/ 与 server-dist/
+npm start       # 生产模式，自动加载 .env
+```
+
+Docker 本地构建与启动（`docker-compose.yml`，宿主机 8080 → 容器 3000）：
+
+```bash
+docker compose up -d --build
+docker compose ps
+docker compose logs -f txt2book
+docker compose down
+```
+
+### 多架构镜像构建与推送
+
+```bash
+docker login -u liaochuanl
+
+docker buildx build --platform linux/amd64,linux/arm64 `
+  -t liaochuanl/txt2book:latest `
+  -t liaochuanl/txt2book:0.5.0 `
+  --provenance=false --push .
+```
+
+（上述为 Windows PowerShell 写法；bash 下反引号换成 `\`。多平台只能 `--push` 或 `--output type=oci,dest=...`，`--load` 仅支持单平台。）
+
+推送后确认两个架构都在：
+
+```bash
+docker buildx imagetools inspect liaochuanl/txt2book:latest
+```
+
+### 版本记录（2026-12-14 核对）
+
+| 项 | 版本 / 值 |
+|---|---|
+| 镜像仓库 | `liaochuanl/txt2book` |
+| 当前发布镜像 tag | `latest` + `0.5.0` |
+| `package.json` version | `0.5.0`（与镜像 tag 一致） |
+| Node 要求 | `>=22`；本机 `v25.6.1` |
+| 镜像基础镜像 | `node:22-alpine`（builder / runner 两阶段） |
+| Docker | `29.4.1` |
+| Docker Buildx | `v0.33.0-desktop.1` |
+| 前端 | Vue `3.5.x` + Vite `5.4.x` |
+| 后端 | Fastify `5.2.x` |
+| sharp / JSZip / pdfkit | `0.33.x` / `3.10.x` / `0.20.x` |
+| 容器端口 | 3000（compose 映射 8080:3000） |
+
 ## 约定
 
 - 提交由用户发起，agent 不执行 commit / push。
